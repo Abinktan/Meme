@@ -1,7 +1,9 @@
+import asyncio
 import html
 import logging
 import os
 import re
+import tempfile
 from pathlib import Path
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -12,7 +14,11 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
+
+from video import render_video
 
 logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
@@ -33,7 +39,23 @@ DOCS = {
 WELCOME = (
     "🎬 <b>Proyek Video Animasi Berseri</b>\n"
     "Serial pendek untuk TikTok, Reels, Shorts, dan Facebook.\n\n"
-    "Pilih menu di bawah ini 👇"
+    "Tekan <b>🎥 Buat Video</b> untuk membuat video dari naskahmu,\n"
+    "atau pilih dokumen proyek di bawah 👇"
+)
+
+MAX_SCENES = 8
+MAX_SCENE_CHARS = 140
+RENDER_LOCK = asyncio.Lock()  # render satu per satu agar server tidak kewalahan
+
+VIDEO_HELP = (
+    "🎥 <b>Buat Video Animasi</b>\n\n"
+    "Kirim naskahmu sekarang. <b>Satu baris = satu adegan</b> "
+    f"(maksimal {MAX_SCENES} adegan, {MAX_SCENE_CHARS} karakter per adegan).\n\n"
+    "Contoh:\n"
+    "<code>Halo, aku Bimo si kucing pemberani!\n"
+    "Hari ini aku mau cari harta karun\n"
+    "Tunggu episode selanjutnya...</code>\n\n"
+    "Hasilnya video teks beranimasi 9:16 tanpa suara, siap diunggah ke TikTok, Reels, atau Shorts."
 )
 
 
@@ -41,7 +63,7 @@ WELCOME = (
 
 def menu_keyboard() -> InlineKeyboardMarkup:
     keys = list(DOCS.items())
-    rows = []
+    rows = [[InlineKeyboardButton("🎥 Buat Video", callback_data="video")]]
     for i in range(0, len(keys), 2):
         rows.append(
             [InlineKeyboardButton(label, callback_data=f"doc:{k}") for k, (_, label, _) in keys[i : i + 2]]
@@ -196,6 +218,74 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_menu(update.message)
 
 
+def cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Batal", callback_data="cancel")]])
+
+
+async def ask_script(message, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["awaiting_script"] = True
+    await safe_send(message, VIDEO_HELP, cancel_keyboard())
+
+
+async def video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ask_script(update.message, context)
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["awaiting_script"] = False
+    await safe_send(update.message, "Dibatalkan.", menu_keyboard())
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.user_data.get("awaiting_script"):
+        await safe_send(update.message, "Pilih menu di bawah 👇", menu_keyboard())
+        return
+
+    scenes = [line.strip() for line in update.message.text.splitlines() if line.strip()]
+    if not scenes:
+        await update.message.reply_text("Naskahnya kosong. Kirim ulang ya.")
+        return
+    if len(scenes) > MAX_SCENES:
+        await update.message.reply_text(
+            f"Terlalu banyak adegan ({len(scenes)}). Maksimal {MAX_SCENES}, silakan kirim ulang."
+        )
+        return
+    scenes = [sc[:MAX_SCENE_CHARS] for sc in scenes]
+
+    context.user_data["awaiting_script"] = False
+    status = await update.message.reply_text(f"⏳ Membuat video ({len(scenes)} adegan)...")
+    out_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
+            out_path = tmp.name
+        async with RENDER_LOCK:
+            await asyncio.get_running_loop().run_in_executor(None, render_video, scenes, out_path)
+        with open(out_path, "rb") as f:
+            await update.message.reply_video(
+                video=f,
+                width=720,
+                height=1280,
+                supports_streaming=True,
+                caption="✅ Video selesai!",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton("🎥 Buat video lagi", callback_data="video")],
+                        [InlineKeyboardButton("⬅️ Menu", callback_data="menu")],
+                    ]
+                ),
+                read_timeout=120,
+                write_timeout=120,
+                connect_timeout=30,
+            )
+        await status.delete()
+    except Exception:
+        log.exception("Gagal membuat video")
+        await status.edit_text("😕 Maaf, video gagal dibuat. Coba lagi dengan naskah lebih pendek.")
+    finally:
+        if out_path and os.path.exists(out_path):
+            os.remove(out_path)
+
+
 async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🏓 pong, bot hidup!")
 
@@ -212,14 +302,21 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     data = query.data or ""
     if data == "menu":
+        context.user_data["awaiting_script"] = False
+        await send_menu(query.message)
+    elif data == "video":
+        await ask_script(query.message, context)
+    elif data == "cancel":
+        context.user_data["awaiting_script"] = False
         await send_menu(query.message)
     elif data.startswith("doc:") and data[4:] in DOCS:
         await send_doc(query.message, data[4:])
 
 
 async def post_init(app: Application):
-    commands = [BotCommand("start", "Tampilkan menu")]
+    commands = [BotCommand("start", "Tampilkan menu"), BotCommand("video", "Buat video animasi")]
     commands += [BotCommand(k, title) for k, (_, _, title) in DOCS.items()]
+    commands.append(BotCommand("batal", "Batalkan pembuatan video"))
     commands.append(BotCommand("ping", "Cek bot hidup"))
     await app.bot.set_my_commands(commands)
 
@@ -232,9 +329,12 @@ def main():
     app = Application.builder().token(token).post_init(post_init).build()
     app.add_handler(CommandHandler(["start", "help", "menu"], start))
     app.add_handler(CommandHandler("ping", ping))
+    app.add_handler(CommandHandler("video", video_cmd))
+    app.add_handler(CommandHandler("batal", cancel_cmd))
     for key in DOCS:
         app.add_handler(CommandHandler(key, make_doc_handler(key)))
     app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
     log.info("Bot berjalan (polling)...")
     app.run_polling()
