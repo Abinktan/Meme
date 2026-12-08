@@ -18,7 +18,7 @@ from telegram.ext import (
     filters,
 )
 
-from video import render_video
+from video import MAX_SCENES, parse_script, render_video
 
 logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
@@ -43,21 +43,23 @@ WELCOME = (
     "atau pilih dokumen proyek di bawah 👇"
 )
 
-MAX_SCENES = 8
-MAX_SCENE_CHARS = 140
 RENDER_LOCK = asyncio.Lock()  # render satu per satu agar server tidak kewalahan
 
 VIDEO_HELP = (
     "🎥 <b>Buat Video Animasi</b>\n\n"
-    "Kirim naskahmu sekarang. <b>Satu baris = satu adegan</b> "
-    f"(maksimal {MAX_SCENES} adegan, {MAX_SCENE_CHARS} karakter per adegan).\n\n"
+    "Kirim naskah dialog. <b>Satu baris = satu adegan</b> "
+    f"(maksimal {MAX_SCENES} adegan, hingga 4 karakter). Karakter dibuat otomatis dari nama pembicara.\n\n"
     "Contoh:\n"
-    "<code>Halo, aku Bimo si kucing pemberani!\n"
-    "Hari ini aku mau cari harta karun\n"
-    "Tunggu episode selanjutnya...</code>\n\n"
-    "Hasilnya video teks beranimasi 9:16 tanpa suara, siap diunggah ke TikTok, Reels, atau Shorts."
+    "<code>Dian dan Puput duduk di teras rumah.\n"
+    "Dian: \"Put, boleh aku bicara sesuatu?\"\n"
+    "Puput: \"Bicara apa? Kok serius banget?\"\n"
+    "Dian menggenggam tangan Puput. \"Maukah kamu menjadi istriku?\"</code>\n\n"
+    "Tips:\n"
+    "• Format <code>Nama: \"dialog\"</code> paling akurat\n"
+    "• Baris tanpa nama jadi teks narasi di atas layar\n"
+    "• Awalan waktu seperti <code>3 15-22 detik</code> dibaca sebagai durasi adegan\n\n"
+    "Hasil: video kartun 9:16 tanpa suara. Mulut karakter bergerak saat bicara."
 )
-
 
 # ---------- Tampilan ----------
 
@@ -241,19 +243,18 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_send(update.message, "Pilih menu di bawah 👇", menu_keyboard())
         return
 
-    scenes = [line.strip() for line in update.message.text.splitlines() if line.strip()]
-    if not scenes:
-        await update.message.reply_text("Naskahnya kosong. Kirim ulang ya.")
+    try:
+        scenes = parse_script(update.message.text)
+    except ValueError as err:
+        await update.message.reply_text(f"{err} Silakan kirim ulang naskahnya.")
         return
-    if len(scenes) > MAX_SCENES:
-        await update.message.reply_text(
-            f"Terlalu banyak adegan ({len(scenes)}). Maksimal {MAX_SCENES}, silakan kirim ulang."
-        )
-        return
-    scenes = [sc[:MAX_SCENE_CHARS] for sc in scenes]
 
     context.user_data["awaiting_script"] = False
-    status = await update.message.reply_text(f"⏳ Membuat video ({len(scenes)} adegan)...")
+    total = int(sum(sc["duration"] for sc in scenes))
+    status = await update.message.reply_text(
+        f"⏳ Membuat video ({len(scenes)} adegan, sekitar {total} detik)...\n"
+        "Prosesnya bisa sampai 1 menit, mohon tunggu."
+    )
     out_path = None
     try:
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
